@@ -1,44 +1,92 @@
-#include <nRF24L01.h>
-#include <SPI.h>
-#include <RF24.h>
+#include <Arduino.h>
 
-RF24 radio(4, 5);  // CE, CSN
-const byte address[6] = "00001";
+// 433 MHz transmitter
+const int RF_TX = 4;
 
-struct Data {
-  int16_t throttle;
-  int16_t steering;
-};
+// Joystick connections
+const int JOYSTICK_X = 34;
+const int JOYSTICK_Y = 35;
 
-Data data;
+// Read joystick and convert to 0-254
+uint8_t readJoystick(int pin) {
+    int value = analogRead(pin);
 
-const int joystickX = 34;
-const int joystickY = 35;
+    int output = map(value, 0, 4095, 0, 254);
+
+    // Dead zone around joystick center
+    if (abs(output - 127) < 12) {
+        output = 127;
+    }
+
+    return constrain(output, 0, 254);
+}
+
+// Transmit a bit
+// 0 = 500 us HIGH
+// 1 = 1500 us HIGH
+// Each bit ends with 500 us LOW
+void sendBit(bool bitValue) {
+    digitalWrite(RF_TX, HIGH);
+
+    if (bitValue) {
+        delayMicroseconds(1500);
+    } else {
+        delayMicroseconds(500);
+    }
+
+    digitalWrite(RF_TX, LOW);
+    delayMicroseconds(500);
+}
+
+// Send a complete 32-bit packet
+void sendPacket(uint32_t packet) {
+    // Synchronization gap
+    digitalWrite(RF_TX, LOW);
+    delayMicroseconds(10000);
+
+    for (int i = 31; i >= 0; i--) {
+        sendBit((packet >> i) & 1);
+    }
+
+    digitalWrite(RF_TX, LOW);
+}
 
 void setup() {
-  Serial.begin(115200);
+    Serial.begin(9600);
 
-  radio.begin();
-  radio.openWritingPipe(address);
-  radio.setPALevel(RF24_PA_LOW);
-  radio.stopListening();
+    pinMode(RF_TX, OUTPUT);
+    digitalWrite(RF_TX, LOW);
 
-  data.throttle = 0;
-  data.steering = 0;
+    pinMode(JOYSTICK_X, INPUT);
+    pinMode(JOYSTICK_Y, INPUT);
+
+    analogReadResolution(12);
+
+    Serial.println("ESP32 Transmitter Ready");
 }
 
 void loop() {
-  int x = analogRead(joystickX);
-  int y = analogRead(joystickY);
+    uint8_t throttle = readJoystick(JOYSTICK_Y);
+    uint8_t steering = readJoystick(JOYSTICK_X);
 
-  data.steering = map(x, 0, 4095, -255, 255);
-  data.throttle = map(y, 0, 4095, 255, -255);
+    uint8_t marker = 0xA5;
+    uint8_t checksum = marker ^ throttle ^ steering;
 
-  // Joystick dead zone
-  if (abs(data.steering) < 25) data.steering = 0;
-  if (abs(data.throttle) < 25) data.throttle = 0;
+    uint32_t packet =
+        ((uint32_t)marker << 24) |
+        ((uint32_t)throttle << 16) |
+        ((uint32_t)steering << 8) |
+        checksum;
 
-  radio.write(&data, sizeof(data));
+    // Send packet
+    sendPacket(packet);
 
-  delay(20);
+    // Display joystick readings
+    Serial.print("Throttle: ");
+    Serial.print(throttle);
+
+    Serial.print(" | Steering: ");
+    Serial.println(steering);
+
+    delay(50);
 }
