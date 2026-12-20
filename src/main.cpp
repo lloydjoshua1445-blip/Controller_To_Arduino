@@ -1,81 +1,140 @@
+
 #include <Arduino.h>
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
 
-const byte RF_TX = 17;
+// Joystick configuration
+const int JOYSTICK_Y = 35;
+const int CENTER = 1770;
+const int DEADZONE = 100;
+const int FULL_UP = 4095;
 
-// Left joystick
-const byte LEFT_X = 34;
-const byte LEFT_Y = 35;
+// Wireless channel
+const int WIFI_CHANNEL = 1;
 
-// Right joystick
-const byte RIGHT_X = 32;
-const byte RIGHT_Y = 33;
+// Broadcast address for initial testing
+uint8_t receiverAddress[] = {
+    0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF
+};
 
-void sendBit(bool bitValue) {
-    digitalWrite(RF_TX, HIGH);
+// Data packet
+struct ControlPacket {
+    uint8_t throttle;
+};
 
-    if (bitValue) {
-        delayMicroseconds(1500);
-    } else {
-        delayMicroseconds(500);
+ControlPacket packet;
+
+// Average joystick readings
+int readJoystick() {
+    long total = 0;
+
+    for (int i = 0; i < 16; i++) {
+        total += analogRead(JOYSTICK_Y);
     }
 
-    digitalWrite(RF_TX, LOW);
-    delayMicroseconds(500);
+    return total / 16;
 }
 
-void sendByte(byte value) {
-    for (int i = 7; i >= 0; i--) {
-        sendBit((value >> i) & 1);
+// Convert ADC reading to PWM
+uint8_t getThrottle(int value) {
+    int start = CENTER + DEADZONE;
+
+    if (value <= start) {
+        return 0;
     }
-}
 
-void sendPacket(byte throttle, byte roll,
-                byte pitch, byte yaw) {
+    int pwm = map(value, start, FULL_UP, 0, 255);
 
-    byte marker = 0xA5;
-    byte checksum = marker ^ throttle ^
-                    roll ^ pitch ^ yaw;
-
-    // Start pulse
-    digitalWrite(RF_TX, HIGH);
-    delayMicroseconds(5000);
-    digitalWrite(RF_TX, LOW);
-    delayMicroseconds(1000);
-
-    sendByte(marker);
-    sendByte(throttle);
-    sendByte(roll);
-    sendByte(pitch);
-    sendByte(yaw);
-    sendByte(checksum);
-}
-
-byte centeredAxis(int value) {
-    value = constrain(value, 0, 4095);
-    return map(value, 0, 4095, 0, 255);
+    return constrain(pwm, 0, 255);
 }
 
 void setup() {
     Serial.begin(115200);
 
-    pinMode(RF_TX, OUTPUT);
-    digitalWrite(RF_TX, LOW);
-
+    // Configure joystick ADC
+    pinMode(JOYSTICK_Y, INPUT);
     analogReadResolution(12);
+    analogSetPinAttenuation(JOYSTICK_Y, ADC_11db);
+
+    // Enable ESP32 wireless radio
+    WiFi.mode(WIFI_STA);
+    WiFi.disconnect();
+
+    // Set wireless channel
+    esp_wifi_set_channel(
+        WIFI_CHANNEL,
+        WIFI_SECOND_CHAN_NONE
+    );
+
+    // Initialize ESP-NOW
+    if (esp_now_init() != ESP_OK) {
+        Serial.println("ESP-NOW initialization failed!");
+        while (true) {
+            delay(1000);
+        }
+    }
+
+    // Configure receiver
+    esp_now_peer_info_t peerInfo = {};
+
+    memcpy(peerInfo.peer_addr,
+           receiverAddress, 6);
+
+    peerInfo.channel = WIFI_CHANNEL;
+    peerInfo.encrypt = false;
+    peerInfo.ifidx = WIFI_IF_STA;
+
+    if (esp_now_add_peer(&peerInfo) != ESP_OK) {
+        Serial.println("Failed to add receiver!");
+        while (true) {
+            delay(1000);
+        }
+    }
+
+    Serial.println("ESP-NOW controller ready!");
+
+    Serial.print("Controller MAC: ");
+    Serial.println(WiFi.macAddress());
+
+    // Require zero throttle at startup
+    Serial.println("Release joystick to arm.");
+
+    while (getThrottle(readJoystick()) != 0) {
+        delay(50);
+    }
+
+    Serial.println("Controller armed.");
 }
 
 void loop() {
-    int leftX = analogRead(LEFT_X);
-    int leftY = analogRead(LEFT_Y);
-    int rightX = analogRead(RIGHT_X);
-    int rightY = analogRead(RIGHT_Y);
 
-    byte throttle = map(leftY, 4095, 0, 0, 255);
-    byte yaw = centeredAxis(leftX);
-    byte roll = centeredAxis(rightX);
-    byte pitch = map(rightY, 4095, 0, 0, 255);
+    int joystick = readJoystick();
 
-    sendPacket(throttle, roll, pitch, yaw);
+    packet.throttle = getThrottle(joystick);
 
-    delay(30);
+    // Send throttle wirelessly
+    esp_err_t result = esp_now_send(
+        receiverAddress,
+        (uint8_t *)&packet,
+        sizeof(packet)
+    );
+
+    // Serial debugging
+    Serial.print("ADC: ");
+    Serial.print(joystick);
+
+    Serial.print(" | PWM: ");
+    Serial.print(packet.throttle);
+
+    Serial.print(" | TX: ");
+
+    if (result == ESP_OK) {
+        Serial.println("Queued");
+    } else {
+        Serial.println("Error");
+    }
+
+    delay(20);
 }
